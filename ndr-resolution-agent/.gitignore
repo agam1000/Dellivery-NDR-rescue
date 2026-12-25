@@ -1,0 +1,7 @@
+API_KEY.txt
+settings.json
+__pycache__/
+*.py[cod]
+.pytest_cache/
+API_KEY.txt
+.vscode
