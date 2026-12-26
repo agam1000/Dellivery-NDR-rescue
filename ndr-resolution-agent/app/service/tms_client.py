@@ -2,6 +2,11 @@ import httpx
 import time
 from app.service.rate_limiter import RateLimiter
 
+class UncertainWriteError(Exception):
+    def __init__(self, message, idempotency_key):
+        super().__init__(message)
+        self.idempotency_key = idempotency_key
+
 class TMSClient:
     def __init__(self, base_url: str, api_key: str):
         self.rate_limiter = RateLimiter()
@@ -101,3 +106,92 @@ class TMSClient:
                     raise
 
                 time.sleep(2 ** attempt)
+
+    def _write_request(self, method, url, idempotency_key, **kwargs):
+        headers = dict(kwargs.pop("headers", {}) or {})
+        headers["Idempotency-Key"] = idempotency_key
+
+        self.rate_limiter.wait()
+
+        try:
+            response = self.client.request(
+                method,
+                url,
+                headers=headers,
+                **kwargs
+            )
+
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            raise UncertainWriteError(
+                "Write outcome is unknown. Reconciliation required.",
+                idempotency_key
+            ) from exc
+
+        if response.status_code >= 500:
+            raise UncertainWriteError(
+                f"TMS returned {response.status_code}. Reconciliation required.",
+                idempotency_key
+            )
+
+        response.raise_for_status()
+
+        if response.status_code == 204 or not response.content:
+            return None
+
+        return response.json()
+
+    
+    def schedule_reattempt(self, awb: str, payload: dict, idempotency_key: str):
+        return self._write_request(
+            "POST",
+            f"/v1/shipments/{awb}/reattempt",
+            idempotency_key=idempotency_key,
+            json=payload
+        )
+
+
+    def update_address(self, awb: str, payload: dict, idempotency_key: str):
+        return self._write_request(
+            "POST",
+            f"/v1/shipments/{awb}/address",
+            idempotency_key=idempotency_key,
+            json=payload
+        )
+
+
+    def update_payment_mode(self, awb: str, payload: dict, idempotency_key: str):
+        return self._write_request(
+            "POST",
+            f"/v1/shipments/{awb}/payment-mode",
+            idempotency_key=idempotency_key,
+            json=payload
+        )
+
+
+    def confirm_rto(self, awb: str, payload: dict, idempotency_key: str):
+        return self._write_request(
+            "POST",
+            f"/v1/shipments/{awb}/rto",
+            idempotency_key=idempotency_key,
+            json=payload
+        )
+
+
+    def opt_out(self, awb: str, payload: dict, idempotency_key: str):
+        return self._write_request(
+            "POST",
+            f"/v1/shipments/{awb}/opt-out",
+            idempotency_key=idempotency_key,
+            json=payload
+        )
+
+
+    def check_pincode(self, pincode: str):
+        response = self._request_with_retry(
+            "GET",
+            f"/v1/pincodes/{pincode}"
+        )
+
+        response.raise_for_status()
+        return response.json()
+
