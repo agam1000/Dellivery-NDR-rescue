@@ -10,6 +10,7 @@ class RateLimiter:
         self.requests = deque()
         self.lock = Lock()
 
+
     def wait(self):
         while True:
             with self.lock:

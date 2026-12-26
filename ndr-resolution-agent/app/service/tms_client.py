@@ -1,11 +1,25 @@
 import httpx
 import time
 from app.service.rate_limiter import RateLimiter
+from .idempotency_store import IdempotencyStore
+
+
 
 class UncertainWriteError(Exception):
     def __init__(self, message, idempotency_key):
         super().__init__(message)
         self.idempotency_key = idempotency_key
+
+
+class OperationAlreadyProcessedError(Exception):
+    pass
+
+
+class UncertainWriteError(Exception):
+    def __init__(self, message, idempotency_key):
+        super().__init__(message)
+        self.idempotency_key = idempotency_key
+
 
 class TMSClient:
     def __init__(self, base_url: str, api_key: str):
@@ -47,24 +61,29 @@ class TMSClient:
         return data
 
     def get_all_ndrs(self, status: str = "open", per_page: int = 50) -> list:
-
         all_ndrs = []
         page = 1
 
-        while page is not None:
-            response = self.get_ndrs(status=status, page=page, per_page=per_page)
+        while True:
+            response = self.get_ndrs(
+                status=status,
+                page=page,
+                per_page=per_page
+            )
 
-            if not isinstance(response, dict):
-                raise ValueError("Expected a dictionary response from the NDR API")
-
-            
-            records = response.get("data")
-
-            if not isinstance(records, list):
-                raise ValueError("NDR response does not contain a list of records")
+            if isinstance(response, dict):
+                records = response.get("data", [])
+                next_page = response.get("next_page")
+            else:
+                records = response
+                next_page = None
 
             all_ndrs.extend(records)
-            page = response.get("next_page")
+
+            if not next_page:
+                break
+
+            page = next_page
 
         return all_ndrs
 
@@ -107,9 +126,35 @@ class TMSClient:
 
                 time.sleep(2 ** attempt)
 
-    def _write_request(self, method, url, idempotency_key, **kwargs):
+    def _write_request(self, method, url, operation_id, action, **kwargs):
+
+        operation = self.idempotency_store.prepare(
+            operation_id,
+            action
+        )
+
+        key = operation["idempotency_key"]
+        status = operation["status"]
+
+        if not operation["is_new"]:
+            if status == "CONFIRMED":
+                raise OperationAlreadyProcessedError(
+                    "This operation has already succeeded."
+                )
+
+            if status == "FAILED":
+                raise OperationAlreadyProcessedError(
+                    "This operation previously failed. Create a new operation "
+                    "only after reviewing the failure."
+                )
+
+            raise UncertainWriteError(
+                f"Operation is {status}. Reconciliation required.",
+                key
+            )
+
         headers = dict(kwargs.pop("headers", {}) or {})
-        headers["Idempotency-Key"] = idempotency_key
+        headers["Idempotency-Key"] = key
 
         self.rate_limiter.wait()
 
@@ -121,67 +166,99 @@ class TMSClient:
                 **kwargs
             )
 
-        except (httpx.TimeoutException, httpx.TransportError) as exc:
-            raise UncertainWriteError(
-                "Write outcome is unknown. Reconciliation required.",
-                idempotency_key
-            ) from exc
+            if response.status_code >= 500:
+                raise UncertainWriteError(
+                    "TMS returned a server error. Reconciliation required.",
+                    key
+                )
 
-        if response.status_code >= 500:
-            raise UncertainWriteError(
-                f"TMS returned {response.status_code}. Reconciliation required.",
-                idempotency_key
+            response.raise_for_status()
+
+            result = (
+                None
+                if response.status_code == 204 or not response.content
+                else response.json()
             )
 
-        response.raise_for_status()
+            self.idempotency_store.update_status(
+                operation_id,
+                "CONFIRMED"
+            )
 
-        if response.status_code == 204 or not response.content:
-            return None
+            return result
 
-        return response.json()
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            self.idempotency_store.update_status(
+                operation_id,
+                "UNCERTAIN"
+            )
+
+            raise UncertainWriteError(
+                "Write outcome unknown. Reconciliation required.",
+                key
+            ) from exc
+
+        except UncertainWriteError:
+            self.idempotency_store.update_status(
+                operation_id,
+                "UNCERTAIN"
+            )
+            raise
+
+        except httpx.HTTPStatusError:
+            self.idempotency_store.update_status(
+                operation_id,
+                "FAILED"
+            )
+            raise
 
     
-    def schedule_reattempt(self, awb: str, payload: dict, idempotency_key: str):
+    def schedule_reattempt(self, awb, payload, operation_id):
         return self._write_request(
             "POST",
             f"/v1/shipments/{awb}/reattempt",
-            idempotency_key=idempotency_key,
+            operation_id=operation_id,
+            action="schedule_reattempt",
             json=payload
         )
 
 
-    def update_address(self, awb: str, payload: dict, idempotency_key: str):
+    def update_address(self, awb, payload, operation_id):
         return self._write_request(
             "POST",
             f"/v1/shipments/{awb}/address",
-            idempotency_key=idempotency_key,
+            operation_id=operation_id,
+            action="update_address",
             json=payload
         )
 
 
-    def update_payment_mode(self, awb: str, payload: dict, idempotency_key: str):
+    def update_payment_mode(self, awb, payload, operation_id):
         return self._write_request(
             "POST",
             f"/v1/shipments/{awb}/payment-mode",
-            idempotency_key=idempotency_key,
+            operation_id=operation_id,
+            action="update_payment_mode",
             json=payload
         )
 
 
-    def confirm_rto(self, awb: str, payload: dict, idempotency_key: str):
+    def confirm_rto(self, awb, payload, operation_id):
         return self._write_request(
             "POST",
             f"/v1/shipments/{awb}/rto",
-            idempotency_key=idempotency_key,
+            operation_id=operation_id,
+            action="confirm_rto",
             json=payload
         )
 
 
-    def opt_out(self, awb: str, payload: dict, idempotency_key: str):
+    def opt_out(self, awb, payload, operation_id):
         return self._write_request(
             "POST",
             f"/v1/shipments/{awb}/opt-out",
-            idempotency_key=idempotency_key,
+            operation_id=operation_id,
+            action="opt_out",
             json=payload
         )
 
