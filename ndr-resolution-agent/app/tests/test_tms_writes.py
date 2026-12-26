@@ -158,3 +158,6 @@ def test_duplicate_operation_is_blocked_after_restart(tmp_path, monkeypatch):
     assert calls == 1
 
     client2.client.close()
+
+
+    

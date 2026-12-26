@@ -1,3 +1,4 @@
+
 import sqlite3
 import uuid
 from pathlib import Path
@@ -9,7 +10,9 @@ class IdempotencyStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
-        with sqlite3.connect(self.db_path) as conn:
+        conn = sqlite3.connect(self.db_path, timeout=30)
+
+        try:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS operations (
                     operation_id TEXT PRIMARY KEY,
@@ -20,9 +23,24 @@ class IdempotencyStore:
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+            conn.commit()
+
+        finally:
+            conn.close()
 
     def prepare(self, operation_id: str, action: str):
-        with sqlite3.connect(self.db_path) as conn:
+        """
+        Atomically create or retrieve an operation.
+
+        BEGIN IMMEDIATE prevents two workers from simultaneously
+        claiming the same new operation.
+        """
+
+        conn = sqlite3.connect(self.db_path, timeout=30)
+
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+
             existing = conn.execute(
                 """
                 SELECT operation_id, action, idempotency_key, status
@@ -33,10 +51,13 @@ class IdempotencyStore:
             ).fetchone()
 
             if existing:
-                if existing[1] != action:
-                    raise ValueError("Operation ID already used for another action")
 
-                return {
+                if existing[1] != action:
+                    raise ValueError(
+                        "Operation ID already used for another action"
+                    )
+
+                result = {
                     "operation_id": existing[0],
                     "action": existing[1],
                     "idempotency_key": existing[2],
@@ -44,18 +65,25 @@ class IdempotencyStore:
                     "is_new": False
                 }
 
+                conn.commit()
+                return result
+
             key = str(uuid.uuid4())
 
             conn.execute(
                 """
-                INSERT INTO operations
-                (operation_id, action, idempotency_key, status)
+                INSERT INTO operations (
+                    operation_id,
+                    action,
+                    idempotency_key,
+                    status
+                )
                 VALUES (?, ?, ?, 'PENDING')
                 """,
                 (operation_id, action, key)
             )
 
-            return {
+            result = {
                 "operation_id": operation_id,
                 "action": action,
                 "idempotency_key": key,
@@ -63,24 +91,62 @@ class IdempotencyStore:
                 "is_new": True
             }
 
+            conn.commit()
+            return result
+
+        except Exception:
+            conn.rollback()
+            raise
+
+        finally:
+            conn.close()
+
     def update_status(self, operation_id: str, status: str):
-        allowed = {"PENDING", "CONFIRMED", "UNCERTAIN", "FAILED"}
+
+        allowed = {
+            "PENDING",
+            "CONFIRMED",
+            "UNCERTAIN",
+            "FAILED"
+        }
 
         if status not in allowed:
             raise ValueError(f"Invalid operation status: {status}")
 
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
+        conn = sqlite3.connect(self.db_path, timeout=30)
+
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+
+            cursor = conn.execute(
                 """
                 UPDATE operations
-                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                SET status = ?,
+                    updated_at = CURRENT_TIMESTAMP
                 WHERE operation_id = ?
                 """,
                 (status, operation_id)
             )
 
+            if cursor.rowcount == 0:
+                raise ValueError(
+                    f"Operation not found: {operation_id}"
+                )
+
+            conn.commit()
+
+        except Exception:
+            conn.rollback()
+            raise
+
+        finally:
+            conn.close()
+
     def get(self, operation_id: str):
-        with sqlite3.connect(self.db_path) as conn:
+
+        conn = sqlite3.connect(self.db_path, timeout=30)
+
+        try:
             row = conn.execute(
                 """
                 SELECT operation_id, action, idempotency_key, status
@@ -89,6 +155,9 @@ class IdempotencyStore:
                 """,
                 (operation_id,)
             ).fetchone()
+
+        finally:
+            conn.close()
 
         if row is None:
             return None
@@ -99,3 +168,4 @@ class IdempotencyStore:
             "idempotency_key": row[2],
             "status": row[3]
         }
+    

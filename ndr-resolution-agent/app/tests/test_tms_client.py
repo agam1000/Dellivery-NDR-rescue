@@ -27,6 +27,7 @@ def test_get_shipment(client):
 
     assert isinstance(shipment, dict)
 
+
 def test_get_all_ndrs(client):
     all_ndrs = client.get_all_ndrs()
 
@@ -73,6 +74,7 @@ def test_get_ndrs_retries_after_timeout(monkeypatch):
 
     assert get.call_count == 2
 
+
 def test_get_ndrs_retries_after_500(monkeypatch):
     client = TMSClient("https://example.test", "test-api-key")
 
@@ -98,3 +100,26 @@ def test_get_ndrs_retries_after_500(monkeypatch):
     }
 
     assert get.call_count == 2
+
+
+def test_retry_delay_seconds():
+    client = TMSClient("https://example.com", "test-key")
+
+    response = httpx.Response(
+        429,
+        headers={"Retry-After": "30"}
+    )
+
+    assert client._get_retry_delay(response) == 30
+
+    client.client.close()
+
+
+def test_retry_delay_missing_header():
+    client = TMSClient("https://example.com", "test-key")
+
+    response = httpx.Response(429)
+
+    assert client._get_retry_delay(response) == 1
+
+    client.client.close()

@@ -2,7 +2,8 @@ import httpx
 import time
 from app.service.rate_limiter import RateLimiter
 from .idempotency_store import IdempotencyStore
-
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 
 class UncertainWriteError(Exception):
@@ -24,6 +25,7 @@ class UncertainWriteError(Exception):
 class TMSClient:
     def __init__(self, base_url: str, api_key: str):
         self.rate_limiter = RateLimiter()
+        self.idempotency_store = IdempotencyStore()
         self.base_url = base_url
         self.api_key = api_key
         self.client = httpx.Client(
@@ -36,13 +38,11 @@ class TMSClient:
         
 
     def get_shipment(self, awb: str):
-        try:
-            response = self.client.get(f"/v1/shipments/{awb}")
-            response.raise_for_status()
-            return response.json()
-        except httpx.HTTPStatusError as e:
-            print(f"Error code: {e.response.status_code}")   
-            raise   
+        response = self._request_with_retry(
+            "GET",
+            f"/v1/shipments/{awb}"
+        )
+        return response.json()
 
     def get_ndrs(self,status:str = "open", page:int = 1, per_page:int = 50)->dict:
         response = self._request_with_retry(
@@ -89,28 +89,40 @@ class TMSClient:
 
 # to handle 500s and 429
     def _request_with_retry(self, method, url, **kwargs):
+        if method.upper() != "GET":
+            raise ValueError(
+                "_request_with_retry only supports GET requests. "
+                "Use _write_request for write operations."
+            )
+
         max_attempts = 3
 
         for attempt in range(max_attempts):
+
             try:
                 self.rate_limiter.wait()
-                response = self.client.request(method, url, **kwargs)
 
+                response = self.client.request(
+                    method,
+                    url,
+                    **kwargs
+                )
+
+                # Rate limit exceeded
                 if response.status_code == 429:
+
                     if attempt == max_attempts - 1:
                         response.raise_for_status()
 
-                    retry_after = response.headers.get("Retry-After")
-                    wait_time = (
-                        float(retry_after)
-                        if retry_after
-                        else 2 ** attempt
-                    )
-
-                    time.sleep(wait_time)
+                    sleep_for = self._get_retry_delay(response)
+                    time.sleep(sleep_for)
                     continue
 
-                if response.status_code in (500, 502, 503, 504):
+                # Temporary server errors
+                if response.status_code in (
+                    500, 502, 503, 504
+                ):
+
                     if attempt == max_attempts - 1:
                         response.raise_for_status()
 
@@ -120,12 +132,15 @@ class TMSClient:
                 response.raise_for_status()
                 return response
 
-            except (httpx.TimeoutException, httpx.TransportError):
+            except (
+                httpx.TimeoutException,
+                httpx.TransportError
+            ):
+
                 if attempt == max_attempts - 1:
                     raise
 
                 time.sleep(2 ** attempt)
-
     def _write_request(self, method, url, operation_id, action, **kwargs):
 
         operation = self.idempotency_store.prepare(
@@ -272,3 +287,27 @@ class TMSClient:
         response.raise_for_status()
         return response.json()
 
+
+    def _get_retry_delay(self, response):
+        retry_after = response.headers.get("Retry-After")
+
+        if not retry_after:
+            return 1
+
+        try:
+            return max(0, float(retry_after))
+
+        except ValueError:
+            try:
+                retry_time = parsedate_to_datetime(retry_after)
+
+                if retry_time.tzinfo is None:
+                    retry_time = retry_time.replace(tzinfo=timezone.utc)
+
+                return max(
+                    0,
+                    (retry_time - datetime.now(timezone.utc)).total_seconds()
+                )
+
+            except (ValueError, TypeError, OverflowError):
+                return 1
