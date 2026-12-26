@@ -1,7 +1,10 @@
 import httpx
 import time
+from app.service.rate_limiter import RateLimiter
+
 class TMSClient:
     def __init__(self, base_url: str, api_key: str):
+        self.rate_limiter = RateLimiter()
         self.base_url = base_url
         self.api_key = api_key
         self.client = httpx.Client(
@@ -11,6 +14,7 @@ class TMSClient:
             },
             timeout=10.0,
         )
+        
 
     def get_shipment(self, awb: str):
         try:
@@ -65,6 +69,7 @@ class TMSClient:
 
         for attempt in range(max_attempts):
             try:
+                self.rate_limiter.wait()
                 response = self.client.request(method, url, **kwargs)
 
                 if response.status_code == 429:
