@@ -11,7 +11,11 @@ from app.service.message_templates import (
     get_clarification_template,
 )
 from app.service.outbound_messaging import OutboundMessagingService
-from app.service.information_collector import collect_information
+from app.service.information_collector import (
+    collect_information,
+    validate_extracted_intent,
+)
+from app.service.intent_extractor import IntentExtractorService
 from app.service.opt_out_service import OptOutService
 
 
@@ -22,10 +26,12 @@ class ConversationEngine:
         store=None,
         messaging_service=None,
         opt_out_service=None,
+        intent_extractor=None,
     ):
         self.store = store or ConversationStore()
         self.messaging_service = messaging_service or OutboundMessagingService()
         self.opt_out_service = opt_out_service or OptOutService()
+        self.intent_extractor = intent_extractor or IntentExtractorService()
 
     def _compute_customer_id(self, phone):
         if not phone or not hasattr(self.opt_out_service, "get_customer_id"):
@@ -151,9 +157,16 @@ class ConversationEngine:
             )
             conversation.status = ConversationStatus.COLLECTING_INFORMATION
 
-            result = collect_information(
+            intent_result = self.intent_extractor.extract(
                 conversation.normalized_reason,
                 response,
+                conversation.language,
+            )
+
+            result = validate_extracted_intent(
+                conversation.normalized_reason,
+                intent_result,
+                raw_response=response,
             )
 
             if not result["valid"]:
@@ -202,6 +215,10 @@ class ConversationEngine:
                 }
 
             conversation.collected_data[result["field"]] = result["value"]
+            if result.get("structured"):
+                for k, v in result["structured"].items():
+                    if v is not None:
+                        conversation.collected_data[k] = v
             validate_transition(
                 conversation.status, ConversationStatus.READY_FOR_VALIDATION
             )
