@@ -3,6 +3,17 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import contextmanager
+from typing import Optional
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.db.models import (
+    ConversationRecord,
+    MessageRecord,
+    NDRRecord,
+    WebhookEventRecord,
+)
 from app.models.conversation import (
     Conversation,
     ConversationStatus,
@@ -18,10 +29,16 @@ from app.models.message import (
 
 class ConversationStore:
 
-    def __init__(self, db_path="data/conversations.db"):
+    def __init__(
+        self,
+        db_path="data/conversations.db",
+        session_factory: Optional[sessionmaker] = None,
+    ):
+        self.session_factory = session_factory
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._initialize_database()
+        if self.session_factory is None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._initialize_database()
 
     @contextmanager
     def _connect(self, immediate=False):
@@ -43,10 +60,29 @@ class ConversationStore:
             conn.close()
 
     @contextmanager
-    def transaction(self, immediate=True):
-        """Run multiple store operations in a single atomic SQLite transaction."""
-        with self._connect(immediate=immediate) as conn:
+    def _sa_session(self, conn=None):
+        if conn is not None and isinstance(conn, Session):
             yield conn
+            return
+        session: Session = self.session_factory()
+        try:
+            yield session
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    @contextmanager
+    def transaction(self, immediate=True):
+        """Run multiple store operations in a single atomic transaction."""
+        if self.session_factory is not None:
+            with self._sa_session() as session:
+                yield session
+        else:
+            with self._connect(immediate=immediate) as conn:
+                yield conn
 
     def _initialize_database(self):
         with self._connect() as conn:
@@ -126,6 +162,43 @@ class ConversationStore:
             """)
 
     def create_conversation(self, conversation: Conversation, conn=None):
+        if self.session_factory is not None:
+            with self._sa_session(conn) as session:
+                if session.get(NDRRecord, conversation.ndr_id) is None:
+                    session.add(
+                        NDRRecord(
+                            ndr_id=conversation.ndr_id,
+                            awb=conversation.awb,
+                            reason_code=conversation.reason_code,
+                            normalized_reason=conversation.normalized_reason,
+                            customer_id=conversation.customer_id,
+                            status="OPEN",
+                        )
+                    )
+                    session.flush()
+                rec = ConversationRecord(
+                    conversation_id=conversation.conversation_id,
+                    ndr_id=conversation.ndr_id,
+                    awb=conversation.awb,
+                    reason_code=conversation.reason_code,
+                    normalized_reason=conversation.normalized_reason,
+                    language=conversation.language,
+                    status=conversation.status.value,
+                    collected_data=conversation.collected_data,
+                    customer_id=conversation.customer_id,
+                    reminder_count=conversation.reminder_count,
+                    invalid_attempt_count=conversation.invalid_attempt_count,
+                    escalation_reason=conversation.escalation_reason,
+                    created_at=conversation.created_at,
+                    updated_at=conversation.updated_at,
+                )
+                session.add(rec)
+                try:
+                    session.flush()
+                except IntegrityError as exc:
+                    raise ValueError("Conversation or NDR already exists") from exc
+                return conversation
+
         if conn is not None:
             return self._create_conversation(conn, conversation)
         with self._connect(immediate=True) as tx_conn:
@@ -164,6 +237,11 @@ class ConversationStore:
         return conversation
 
     def get_conversation(self, conversation_id: str, conn=None):
+        if self.session_factory is not None:
+            with self._sa_session(conn) as session:
+                rec = session.get(ConversationRecord, conversation_id)
+                return self._sa_to_conversation(rec) if rec else None
+
         if conn is not None:
             row = conn.execute("""
                 SELECT * FROM conversations
@@ -182,6 +260,14 @@ class ConversationStore:
         return self._row_to_conversation(row)
 
     def get_by_ndr_id(self, ndr_id: str, conn=None):
+        if self.session_factory is not None:
+            with self._sa_session(conn) as session:
+                stmt = select(ConversationRecord).where(ConversationRecord.ndr_id == ndr_id)
+                if conn is not None and session.bind and session.bind.dialect.name == "postgresql":
+                    stmt = stmt.with_for_update()
+                rec = session.execute(stmt).scalar_one_or_none()
+                return self._sa_to_conversation(rec) if rec else None
+
         if conn is not None:
             row = conn.execute("""
                 SELECT * FROM conversations
@@ -200,6 +286,26 @@ class ConversationStore:
         return self._row_to_conversation(row)
 
     def update_conversation(self, conversation: Conversation, conn=None):
+        if self.session_factory is not None:
+            with self._sa_session(conn) as session:
+                rec = session.get(ConversationRecord, conversation.conversation_id)
+                if rec is None:
+                    raise ValueError("Conversation not found")
+                validate_transition(ConversationStatus(rec.status), conversation.status)
+                conversation.updated_at = datetime.now(timezone.utc)
+                rec.reason_code = conversation.reason_code
+                rec.normalized_reason = conversation.normalized_reason
+                rec.language = conversation.language
+                rec.status = conversation.status.value
+                rec.collected_data = dict(conversation.collected_data)
+                rec.customer_id = conversation.customer_id
+                rec.reminder_count = conversation.reminder_count
+                rec.invalid_attempt_count = conversation.invalid_attempt_count
+                rec.escalation_reason = conversation.escalation_reason
+                rec.updated_at = conversation.updated_at
+                session.flush()
+                return conversation
+
         if conn is not None:
             return self._update_conversation(conn, conversation)
         with self._connect(immediate=True) as tx_conn:
@@ -249,6 +355,22 @@ class ConversationStore:
         return conversation
 
     def add_message(self, message: Message, conn=None):
+        if self.session_factory is not None:
+            with self._sa_session(conn) as session:
+                session.add(
+                    MessageRecord(
+                        message_id=message.message_id,
+                        conversation_id=message.conversation_id,
+                        direction=message.direction.value,
+                        content=message.content,
+                        status=message.status.value,
+                        provider_message_id=message.provider_message_id,
+                        created_at=message.created_at,
+                    )
+                )
+                session.flush()
+                return message
+
         if conn is not None:
             return self._add_message(conn, message)
         with self._connect(immediate=True) as tx_conn:
@@ -281,6 +403,18 @@ class ConversationStore:
         provider_message_id: str = None,
         conn=None,
     ):
+        if self.session_factory is not None:
+            with self._sa_session(conn) as session:
+                rec = session.get(MessageRecord, message_id)
+                if rec is None:
+                    raise ValueError("Message not found")
+                validate_message_transition(MessageStatus(rec.status), status)
+                rec.status = status.value
+                if provider_message_id:
+                    rec.provider_message_id = provider_message_id
+                session.flush()
+                return self._sa_to_message(rec)
+
         if conn is not None:
             return self._update_message_status(
                 conn, message_id, status, provider_message_id
@@ -322,6 +456,20 @@ class ConversationStore:
         status: MessageStatus,
         conn=None,
     ):
+        if self.session_factory is not None:
+            with self._sa_session(conn) as session:
+                rec = session.execute(
+                    select(MessageRecord).where(
+                        MessageRecord.provider_message_id == provider_message_id
+                    )
+                ).scalar_one_or_none()
+                if rec is None:
+                    return None
+                validate_message_transition(MessageStatus(rec.status), status)
+                rec.status = status.value
+                session.flush()
+                return self._sa_to_message(rec)
+
         if conn is not None:
             return self._update_message_status_by_provider_id(
                 conn, provider_message_id, status
@@ -361,6 +509,19 @@ class ConversationStore:
             ConversationStatus.COLLECTING_INFORMATION.value,
             ConversationStatus.INITIATED.value,
         )
+        if self.session_factory is not None:
+            with self._sa_session(conn) as session:
+                rec = session.execute(
+                    select(ConversationRecord)
+                    .where(
+                        ConversationRecord.customer_id == customer_id,
+                        ConversationRecord.status.in_(active_statuses),
+                    )
+                    .order_by(ConversationRecord.updated_at.desc())
+                    .limit(1)
+                ).scalar_one_or_none()
+                return self._sa_to_conversation(rec) if rec else None
+
         query = """
             SELECT * FROM conversations
             WHERE customer_id = ? AND status IN (?, ?, ?)
@@ -379,6 +540,24 @@ class ConversationStore:
 
     def record_webhook_event(self, event_id: str, event_type: str, conn=None) -> bool:
         """Record a webhook event ID idempotently; returns True if new, False if duplicate."""
+        if self.session_factory is not None:
+            with self._sa_session(conn) as session:
+                if session.get(WebhookEventRecord, event_id) is not None:
+                    return False
+                session.add(
+                    WebhookEventRecord(
+                        event_id=event_id,
+                        event_type=event_type,
+                        processed_at=datetime.now(timezone.utc),
+                    )
+                )
+                try:
+                    session.flush()
+                    return True
+                except IntegrityError:
+                    session.rollback()
+                    return False
+
         if conn is not None:
             return self._record_webhook_event(conn, event_id, event_type)
         with self._connect(immediate=True) as tx_conn:
@@ -397,6 +576,15 @@ class ConversationStore:
         return cursor.rowcount == 1
 
     def get_messages(self, conversation_id: str, conn=None):
+        if self.session_factory is not None:
+            with self._sa_session(conn) as session:
+                recs = session.execute(
+                    select(MessageRecord)
+                    .where(MessageRecord.conversation_id == conversation_id)
+                    .order_by(MessageRecord.created_at.asc(), MessageRecord.message_id.asc())
+                ).scalars()
+                return [self._sa_to_message(r) for r in recs]
+
         if conn is not None:
             rows = conn.execute("""
                 SELECT * FROM messages
@@ -414,6 +602,19 @@ class ConversationStore:
         return [self._row_to_message(row) for row in rows]
 
     def get_stale_waiting_conversations(self, cutoff_iso: str, conn=None):
+        if self.session_factory is not None:
+            cutoff_dt = datetime.fromisoformat(cutoff_iso)
+            with self._sa_session(conn) as session:
+                recs = session.execute(
+                    select(ConversationRecord)
+                    .where(
+                        ConversationRecord.status == ConversationStatus.WAITING_FOR_CUSTOMER.value,
+                        ConversationRecord.updated_at < cutoff_dt,
+                    )
+                    .order_by(ConversationRecord.updated_at.asc())
+                ).scalars()
+                return [self._sa_to_conversation(r) for r in recs]
+
         query = """
             SELECT * FROM conversations
             WHERE status = ? AND updated_at < ?
@@ -426,6 +627,37 @@ class ConversationStore:
             with self._connect() as tx_conn:
                 rows = tx_conn.execute(query, params).fetchall()
         return [self._row_to_conversation(row) for row in rows]
+
+    @staticmethod
+    def _sa_to_conversation(rec: ConversationRecord) -> Conversation:
+        return Conversation(
+            awb=rec.awb,
+            ndr_id=rec.ndr_id,
+            reason_code=rec.reason_code,
+            normalized_reason=rec.normalized_reason,
+            language=rec.language,
+            status=ConversationStatus(rec.status),
+            collected_data=dict(rec.collected_data or {}),
+            customer_id=rec.customer_id,
+            reminder_count=rec.reminder_count,
+            invalid_attempt_count=rec.invalid_attempt_count,
+            escalation_reason=rec.escalation_reason,
+            conversation_id=rec.conversation_id,
+            created_at=rec.created_at,
+            updated_at=rec.updated_at,
+        )
+
+    @staticmethod
+    def _sa_to_message(rec: MessageRecord) -> Message:
+        return Message(
+            conversation_id=rec.conversation_id,
+            direction=MessageDirection(rec.direction),
+            content=rec.content,
+            status=MessageStatus(rec.status),
+            provider_message_id=rec.provider_message_id,
+            message_id=rec.message_id,
+            created_at=rec.created_at,
+        )
 
     @staticmethod
     def _row_to_conversation(row):

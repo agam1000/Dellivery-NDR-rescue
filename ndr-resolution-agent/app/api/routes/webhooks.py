@@ -3,8 +3,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 
-from app.service.conversation_engine import ConversationEngine
-from app.service.messaging_adapter import MockMessagingAdapter, WhatsAppBusinessAdapter
+from app.core.container import get_container
 from app.service.webhook_processor import WebhookProcessor, WebhookSignatureError
 
 router = APIRouter()
@@ -15,17 +14,10 @@ _default_processor: Optional[WebhookProcessor] = None
 def get_webhook_processor() -> WebhookProcessor:
     global _default_processor
     if _default_processor is None:
-        provider = os.getenv("MESSAGING_PROVIDER", "mock").lower()
-        if provider == "whatsapp":
-            adapter = WhatsAppBusinessAdapter()
-        else:
-            adapter = MockMessagingAdapter(
-                webhook_secret=os.getenv("MESSAGING_WEBHOOK_SECRET", "mock-webhook-secret")
-            )
-        engine = ConversationEngine()
+        container = get_container()
         _default_processor = WebhookProcessor(
-            adapter=adapter,
-            engine=engine,
+            adapter=container.messaging_adapter,
+            engine=container.conversation_engine,
             require_signature=os.getenv("WEBHOOK_REQUIRE_SIGNATURE", "true").lower() == "true",
         )
     return _default_processor

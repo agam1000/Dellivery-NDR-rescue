@@ -29,15 +29,27 @@ class AppContainer:
         idempotency_db_path: str = "data/idempotency.db",
         tms_client: Optional[TMSClient] = None,
         adapter=None,
+        use_sqlalchemy_stores: Optional[bool] = None,
     ):
         self.engine = get_engine(database_url)
         init_db(self.engine)
-        self.repository = NDRRepository(get_session_factory(self.engine))
+        self.session_factory = get_session_factory(self.engine)
+        self.repository = NDRRepository(self.session_factory)
 
-        self.conv_store = ConversationStore(db_path=conv_db_path)
+        use_sa = (
+            use_sqlalchemy_stores
+            if use_sqlalchemy_stores is not None
+            else (not str(self.engine.url).startswith("sqlite"))
+        )
+
+        self.conv_store = ConversationStore(
+            db_path=conv_db_path,
+            session_factory=self.session_factory if use_sa else None,
+        )
         self.opt_out_store = OptOutStore(
             secret_path=opt_out_secret_path,
             db_path=opt_out_db_path,
+            session_factory=self.session_factory if use_sa else None,
         )
         self.opt_out_service = OptOutService(store=self.opt_out_store)
 
@@ -71,7 +83,10 @@ class AppContainer:
             tms_base = os.getenv("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net")
             tms_key = os.getenv("TMS_API_KEY", "")
             tms_client = TMSClient(tms_base, tms_key)
-            tms_client.idempotency_store = IdempotencyStore(db_path=idempotency_db_path)
+            tms_client.idempotency_store = IdempotencyStore(
+                db_path=idempotency_db_path,
+                session_factory=self.session_factory if use_sa else None,
+            )
         self.tms_client = tms_client
 
         self.brand_store = BrandConfigStore()
