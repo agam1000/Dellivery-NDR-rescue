@@ -6,6 +6,7 @@ import pytest
 
 from app.core.container import AppContainer, set_container
 from app.main import app
+from app.service.idempotency_store import IdempotencyStore
 from app.service.messaging_adapter import MockMessagingAdapter
 from app.service.tms_client import TMSClient
 
@@ -20,6 +21,7 @@ def api_env(tmp_path, monkeypatch):
     secret_file.write_text(os.urandom(32).hex())
 
     tms = TMSClient("https://tms.example.test", "test-key")
+    tms.idempotency_store = IdempotencyStore(db_path=tmp_path / "idem.db")
     container = AppContainer(
         database_url=f"sqlite:///{tmp_path / 'app.db'}",
         conv_db_path=str(tmp_path / "conv.db"),
