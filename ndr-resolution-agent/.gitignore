@@ -6,3 +6,12 @@ __pycache__/
 API_KEY.txt
 .vscode
 inspect_shipment.py
+OPT_OUT_SECRET.txt
+data/opt_outs.db
+data/opt_outs.db-journal
+data/opt_outs.db-wal
+data/opt_outs.db-shm
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm

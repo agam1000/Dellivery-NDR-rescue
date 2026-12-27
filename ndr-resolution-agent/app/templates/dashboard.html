@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NDR Resolution Operations Dashboard</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+    header { padding: 16px 24px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    h1 { margin: 0; font-size: 1.25rem; }
+    .auth-bar { display: flex; gap: 8px; align-items: center; }
+    input, select, button { background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; font-size: 0.875rem; }
+    button { background: var(--accent); color: #0f172a; font-weight: 600; cursor: pointer; border: none; }
+    button.secondary { background: #334155; color: var(--text); }
+    button.danger { background: var(--err); color: #fff; }
+    button.warn { background: var(--warn); color: #0f172a; }
+    main { padding: 20px 24px; max-width: 1400px; margin: 0 auto; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+    .kpi .label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; }
+    .kpi .val { font-size: 1.5rem; font-weight: 700; margin-top: 4px; }
+    .filters { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
+    .layout { display: grid; grid-template-columns: 1.2fr 1fr; gap: 16px; }
+    @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    tr:hover { background: rgba(56, 189, 248, 0.08); cursor: pointer; }
+    .badge { padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; display: inline-block; }
+    .badge.RESOLVED { background: rgba(34, 197, 94, 0.2); color: var(--ok); }
+    .badge.ESCALATED, .badge.FAILED, .badge.UNCERTAIN { background: rgba(239, 68, 68, 0.2); color: var(--err); }
+    .badge.IN_PROGRESS, .badge.OPEN { background: rgba(56, 189, 248, 0.2); color: var(--accent); }
+    .badge.SUPPRESSED, .badge.CLOSED { background: rgba(148, 163, 184, 0.2); color: var(--muted); }
+    .section-title { font-size: 0.85rem; color: var(--accent); text-transform: uppercase; margin: 14px 0 6px; }
+    .msg { padding: 8px 10px; border-radius: 6px; margin-bottom: 6px; font-size: 0.85rem; background: #0f172a; border: 1px solid var(--border); }
+    .controls { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    pre { background: #0f172a; padding: 8px; border-radius: 6px; font-size: 0.78rem; overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>NDR Resolution Operations Dashboard</h1>
+    <div class="auth-bar">
+      <label for="apiKey" style="font-size:0.8rem;color:var(--muted)">API Key:</label>
+      <input id="apiKey" type="password" value="dev-operator-key" placeholder="X-API-Key" />
+      <button onclick="refreshAll()">Refresh</button>
+    </div>
+  </header>
+  <main>
+    <div class="kpis" id="kpis"></div>
+    <div class="filters">
+      <input id="search" placeholder="Search AWB or NDR ID..." />
+      <select id="statusFilter">
+        <option value="">All Statuses</option>
+        <option value="OPEN">OPEN</option>
+        <option value="IN_PROGRESS">IN_PROGRESS</option>
+        <option value="RESOLVED">RESOLVED</option>
+        <option value="ESCALATED">ESCALATED</option>
+        <option value="SUPPRESSED">SUPPRESSED</option>
+        <option value="CLOSED">CLOSED</option>
+      </select>
+      <input id="brandFilter" placeholder="Filter by Brand..." />
+      <select id="reasonFilter">
+        <option value="">All Reasons</option>
+        <option value="CONTACT_UNAVAILABLE">CONTACT_UNAVAILABLE</option>
+        <option value="ADDRESS_CLARIFICATION">ADDRESS_CLARIFICATION</option>
+        <option value="DELIVERY_RESCHEDULE">DELIVERY_RESCHEDULE</option>
+        <option value="ORDER_CONFIRMATION">ORDER_CONFIRMATION</option>
+        <option value="PAYMENT_READINESS">PAYMENT_READINESS</option>
+      </select>
+      <button onclick="loadNDRs()">Apply Filters</button>
+    </div>
+    <div class="layout">
+      <div class="panel">
+        <h2 style="margin-top:0;font-size:1rem;">NDR Queue</h2>
+        <table>
+          <thead>
+            <tr><th>NDR ID</th><th>AWB</th><th>Brand</th><th>Reason</th><th>Status</th></tr>
+          </thead>
+          <tbody id="ndrTable"></tbody>
+        </table>
+      </div>
+      <div class="panel" id="detailPanel">
+        <p style="color:var(--muted)">Select an NDR row to inspect conversation, decisions, TMS operations, and timeline.</p>
+      </div>
+    </div>
+  </main>
+  <script>
+    function headers() {
+      return { 'Content-Type': 'application/json', 'X-API-Key': document.getElementById('apiKey').value };
+    }
+    async function api(url, opts = {}) {
+      const res = await fetch(url, { ...opts, headers: { ...headers(), ...(opts.headers || {}) } });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Request failed');
+      return data;
+    }
+    async function loadMetrics() {
+      try {
+        const m = await api('/api/metrics');
+        const cards = [
+          ['Total NDRs', m.total_ndrs], ['Pending', m.pending_ndrs],
+          ['In Progress', m.in_progress], ['Resolved', m.resolved],
+          ['Escalated', m.escalated], ['Suppressed', m.suppressed],
+          ['Failed Ops', m.failed_operations], ['Uncertain Writes', m.uncertain_writes]
+        ];
+        document.getElementById('kpis').innerHTML = cards.map(([l, v]) =>
+          `<div class="kpi"><div class="label">${l}</div><div class="val">${v ?? 0}</div></div>`
+        ).join('');
+      } catch (e) {
+        document.getElementById('kpis').innerHTML = `<div class="kpi"><div class="label">Error</div><div class="val" style="font-size:0.9rem;color:var(--err)">${e.message}</div></div>`;
+      }
+    }
+    async function loadNDRs() {
+      const params = new URLSearchParams();
+      const s = document.getElementById('search').value.trim();
+      const st = document.getElementById('statusFilter').value;
+      const b = document.getElementById('brandFilter').value.trim();
+      const r = document.getElementById('reasonFilter').value;
+      if (s) params.set('search', s);
+      if (st) params.set('status', st);
+      if (b) params.set('brand', b);
+      if (r) params.set('reason', r);
+      const data = await api('/api/ndrs?' + params.toString());
+      document.getElementById('ndrTable').innerHTML = data.items.map(item =>
+        `<tr onclick="loadDetail('${item.ndr_id}')">
+          <td>${item.ndr_id}</td><td>${item.awb}</td><td>${item.brand}</td>
+          <td>${item.normalized_reason}</td><td><span class="badge ${item.status}">${item.status}</span></td>
+        </tr>`
+      ).join('') || '<tr><td colspan="5" style="color:var(--muted)">No NDRs found</td></tr>';
+    }
+    async function loadDetail(ndrId) {
+      const d = await api(`/api/ndrs/${ndrId}`);
+      const msgs = (d.messages || []).map(m => `<div class="msg"><b>${m.direction}</b> [${m.status}]: ${m.content}</div>`).join('') || '<p style="color:var(--muted)">No messages</p>';
+      const ops = (d.tms_operations || []).map(o => `<div class="msg">${o.action} — <span class="badge ${o.status}">${o.status}</span> ${o.error_message || ''}</div>`).join('') || '<p style="color:var(--muted)">No TMS operations</p>';
+      const timeline = (d.timeline || []).map(e => `<div class="msg"><b>${e.event_type}</b> (${e.actor}) ${e.from_status || ''} -> ${e.to_status || ''}</div>`).join('');
+      document.getElementById('detailPanel').innerHTML = `
+        <h2 style="margin-top:0;font-size:1rem;">${d.ndr.ndr_id} (${d.ndr.awb}) <span class="badge ${d.ndr.status}">${d.ndr.status}</span></h2>
+        <div class="controls">
+          <button class="warn" onclick="escalateNDR('${ndrId}')">Escalate</button>
+          <button onclick="interveneNDR('${ndrId}', 'retry_resolution')">Safe Retry</button>
+          <button class="secondary" onclick="closeNDR('${ndrId}')">Close</button>
+        </div>
+        <div class="section-title">Collected Information</div>
+        <pre>${JSON.stringify(d.conversation ? d.conversation.collected_data : {}, null, 2)}</pre>
+        <div class="section-title">Conversation History</div>${msgs}
+        <div class="section-title">TMS Operations</div>${ops}
+        <div class="section-title">Event Timeline</div>${timeline}
+      `;
+    }
+    async function escalateNDR(id) {
+      const reason = prompt('Escalation reason:', 'manual_ops_review');
+      if (!reason) return;
+      await api(`/api/ndrs/${id}/escalate`, { method: 'POST', body: JSON.stringify({ reason }) });
+      await refreshAll(); await loadDetail(id);
+    }
+    async function interveneNDR(id, action) {
+      try {
+        await api(`/api/ndrs/${id}/intervene`, { method: 'POST', body: JSON.stringify({ action }) });
+        await refreshAll(); await loadDetail(id);
+      } catch (e) { alert(e.message); }
+    }
+    async function closeNDR(id) {
+      await api(`/api/ndrs/${id}/close`, { method: 'POST' });
+      await refreshAll(); await loadDetail(id);
+    }
+    async function refreshAll() { await Promise.all([loadMetrics(), loadNDRs()]); }
+    refreshAll();
+  </script>
+</body>
+</html>
