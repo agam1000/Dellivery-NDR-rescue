@@ -92,3 +92,38 @@ def get_clarification_template(language="en"):
         language = "en"
 
     return CLARIFICATION_TEMPLATES[language]
+
+
+REMINDER_TEMPLATES = {
+    "en": "Friendly reminder: please share your delivery preference so we can schedule your shipment.",
+    "hi": "अनुस्मारक: कृपया अपनी डिलीवरी प्राथमिकता बताएं ताकि हम आपका ऑर्डर दोबारा भेज सकें।",
+}
+
+NO_PROMISE_TEMPLATES = {
+    "en": "We cannot offer discounts, refunds, or free delivery. Would you like us to re-attempt delivery or process a return?",
+    "hi": "हम छूट, रिफंड या मुफ्त डिलीवरी की पेशकश नहीं कर सकते। क्या आप दोबारा डिलीवरी चाहते हैं या ऑर्डर वापस करना चाहते हैं?",
+}
+
+ESCALATION_TEMPLATES = {
+    "en": "We are connecting your request to our support team so they can assist you further.",
+    "hi": "हम आपका अनुरोध अपनी सहायता टीम को भेज रहे हैं ताकि वे आपकी आगे मदद कर सकें।",
+}
+
+
+def _normalize_lang(language) -> str:
+    if not isinstance(language, str):
+        return "en"
+    lang = language.strip().lower()
+    return lang if lang in ("en", "hi") else "en"
+
+
+def get_reminder_template(language="en") -> str:
+    return REMINDER_TEMPLATES[_normalize_lang(language)]
+
+
+def get_no_promise_template(language="en") -> str:
+    return NO_PROMISE_TEMPLATES[_normalize_lang(language)]
+
+
+def get_escalation_template(language="en") -> str:
+    return ESCALATION_TEMPLATES[_normalize_lang(language)]

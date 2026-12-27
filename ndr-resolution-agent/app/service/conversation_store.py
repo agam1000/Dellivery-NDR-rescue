@@ -61,6 +61,9 @@ class ConversationStore:
                     status TEXT NOT NULL,
                     collected_data TEXT NOT NULL,
                     customer_id TEXT,
+                    reminder_count INTEGER NOT NULL DEFAULT 0,
+                    invalid_attempt_count INTEGER NOT NULL DEFAULT 0,
+                    escalation_reason TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -72,6 +75,12 @@ class ConversationStore:
             }
             if "customer_id" not in columns:
                 conn.execute("ALTER TABLE conversations ADD COLUMN customer_id TEXT")
+            if "reminder_count" not in columns:
+                conn.execute("ALTER TABLE conversations ADD COLUMN reminder_count INTEGER NOT NULL DEFAULT 0")
+            if "invalid_attempt_count" not in columns:
+                conn.execute("ALTER TABLE conversations ADD COLUMN invalid_attempt_count INTEGER NOT NULL DEFAULT 0")
+            if "escalation_reason" not in columns:
+                conn.execute("ALTER TABLE conversations ADD COLUMN escalation_reason TEXT")
 
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS messages (
@@ -129,9 +138,10 @@ class ConversationStore:
                     conversation_id, ndr_id, awb,
                     reason_code, normalized_reason,
                     language, status, collected_data,
-                    customer_id, created_at, updated_at
+                    customer_id, reminder_count, invalid_attempt_count,
+                    escalation_reason, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 conversation.conversation_id,
                 conversation.ndr_id,
@@ -142,6 +152,9 @@ class ConversationStore:
                 conversation.status.value,
                 json.dumps(conversation.collected_data),
                 conversation.customer_id,
+                conversation.reminder_count,
+                conversation.invalid_attempt_count,
+                conversation.escalation_reason,
                 conversation.created_at.isoformat(),
                 conversation.updated_at.isoformat()
             ))
@@ -214,6 +227,9 @@ class ConversationStore:
                 status = ?,
                 collected_data = ?,
                 customer_id = ?,
+                reminder_count = ?,
+                invalid_attempt_count = ?,
+                escalation_reason = ?,
                 updated_at = ?
             WHERE conversation_id = ?
         """, (
@@ -223,6 +239,9 @@ class ConversationStore:
             conversation.status.value,
             json.dumps(conversation.collected_data),
             conversation.customer_id,
+            conversation.reminder_count,
+            conversation.invalid_attempt_count,
+            conversation.escalation_reason,
             conversation.updated_at.isoformat(),
             conversation.conversation_id
         ))
@@ -394,6 +413,20 @@ class ConversationStore:
 
         return [self._row_to_message(row) for row in rows]
 
+    def get_stale_waiting_conversations(self, cutoff_iso: str, conn=None):
+        query = """
+            SELECT * FROM conversations
+            WHERE status = ? AND updated_at < ?
+            ORDER BY updated_at ASC
+        """
+        params = (ConversationStatus.WAITING_FOR_CUSTOMER.value, cutoff_iso)
+        if conn is not None:
+            rows = conn.execute(query, params).fetchall()
+        else:
+            with self._connect() as tx_conn:
+                rows = tx_conn.execute(query, params).fetchall()
+        return [self._row_to_conversation(row) for row in rows]
+
     @staticmethod
     def _row_to_conversation(row):
         return Conversation(
@@ -405,6 +438,9 @@ class ConversationStore:
             status=ConversationStatus(row["status"]),
             collected_data=json.loads(row["collected_data"]),
             customer_id=row["customer_id"],
+            reminder_count=row["reminder_count"],
+            invalid_attempt_count=row["invalid_attempt_count"],
+            escalation_reason=row["escalation_reason"],
             conversation_id=row["conversation_id"],
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["updated_at"])

@@ -82,6 +82,9 @@ class Conversation:
     status: ConversationStatus = ConversationStatus.INITIATED
     collected_data: dict = field(default_factory=dict)
     customer_id: Optional[str] = None
+    reminder_count: int = 0
+    invalid_attempt_count: int = 0
+    escalation_reason: Optional[str] = None
     conversation_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))

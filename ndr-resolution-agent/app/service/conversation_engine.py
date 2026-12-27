@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 from app.models.conversation import (
     Conversation,
     ConversationStatus,
@@ -9,6 +11,9 @@ from app.service.reason_mapper import normalize_reason_code
 from app.service.message_templates import (
     get_message_template,
     get_clarification_template,
+    get_escalation_template,
+    get_no_promise_template,
+    get_reminder_template,
 )
 from app.service.outbound_messaging import OutboundMessagingService
 from app.service.information_collector import (
@@ -27,11 +32,13 @@ class ConversationEngine:
         messaging_service=None,
         opt_out_service=None,
         intent_extractor=None,
+        max_clarification_attempts: int = 2,
     ):
         self.store = store or ConversationStore()
         self.messaging_service = messaging_service or OutboundMessagingService()
         self.opt_out_service = opt_out_service or OptOutService()
         self.intent_extractor = intent_extractor or IntentExtractorService()
+        self.max_clarification_attempts = max_clarification_attempts
 
     def _compute_customer_id(self, phone):
         if not phone or not hasattr(self.opt_out_service, "get_customer_id"):
@@ -163,6 +170,41 @@ class ConversationEngine:
                 conversation.language,
             )
 
+            if intent_result.is_abusive or intent_result.is_prompt_injection:
+                reason = (
+                    "abusive_message"
+                    if intent_result.is_abusive
+                    else "prompt_injection_detected"
+                )
+                escalation_msg = get_escalation_template(conversation.language)
+                outbound_message = Message(
+                    conversation_id=conversation.conversation_id,
+                    direction=MessageDirection.OUTBOUND,
+                    content=escalation_msg,
+                    status=MessageStatus.PENDING,
+                )
+                prepared_message = self._dispatch_outbound(phone, outbound_message)
+                if prepared_message is None:
+                    validate_transition(conversation.status, ConversationStatus.SUPPRESSED)
+                    conversation.status = ConversationStatus.SUPPRESSED
+                    self.store.update_conversation(conversation, conn=conn)
+                    return {
+                        "status": "SUPPRESSED",
+                        "message": None,
+                        "conversation": conversation,
+                    }
+                self.store.add_message(prepared_message, conn=conn)
+                validate_transition(conversation.status, ConversationStatus.NEEDS_REVIEW)
+                conversation.status = ConversationStatus.NEEDS_REVIEW
+                conversation.escalation_reason = reason
+                self.store.update_conversation(conversation, conn=conn)
+                return {
+                    "status": "NEEDS_REVIEW",
+                    "message": escalation_msg,
+                    "conversation": conversation,
+                    "reason": reason,
+                }
+
             result = validate_extracted_intent(
                 conversation.normalized_reason,
                 intent_result,
@@ -170,14 +212,26 @@ class ConversationEngine:
             )
 
             if not result["valid"]:
-                clarification = get_clarification_template(
-                    conversation.language
-                )
+                conversation.invalid_attempt_count += 1
+                if conversation.invalid_attempt_count >= self.max_clarification_attempts:
+                    reason = "max_clarification_attempts_exceeded"
+                    reply_text = get_escalation_template(conversation.language)
+                    next_status = ConversationStatus.NEEDS_REVIEW
+                    outcome_status = "NEEDS_REVIEW"
+                    conversation.escalation_reason = reason
+                elif intent_result.intent == "unsupported_request":
+                    reply_text = get_no_promise_template(conversation.language)
+                    next_status = ConversationStatus.WAITING_FOR_CUSTOMER
+                    outcome_status = "INVALID_RESPONSE"
+                else:
+                    reply_text = get_clarification_template(conversation.language)
+                    next_status = ConversationStatus.WAITING_FOR_CUSTOMER
+                    outcome_status = "INVALID_RESPONSE"
 
                 outbound_message = Message(
                     conversation_id=conversation.conversation_id,
                     direction=MessageDirection.OUTBOUND,
-                    content=clarification,
+                    content=reply_text,
                     status=MessageStatus.PENDING,
                 )
 
@@ -201,15 +255,13 @@ class ConversationEngine:
 
                 self.store.add_message(prepared_message, conn=conn)
 
-                validate_transition(
-                    conversation.status, ConversationStatus.WAITING_FOR_CUSTOMER
-                )
-                conversation.status = ConversationStatus.WAITING_FOR_CUSTOMER
+                validate_transition(conversation.status, next_status)
+                conversation.status = next_status
                 self.store.update_conversation(conversation, conn=conn)
 
                 return {
-                    "status": "INVALID_RESPONSE",
-                    "message": clarification,
+                    "status": outcome_status,
+                    "message": reply_text,
                     "conversation": conversation,
                     "error": result["error"],
                 }
@@ -232,3 +284,75 @@ class ConversationEngine:
                 "conversation": conversation,
                 "collected_data": conversation.collected_data,
             }
+
+    def escalate_conversation(self, ndr_id: str, reason: str) -> Conversation:
+        """Manually or automatically escalate a conversation to human review."""
+        with self.store.transaction() as conn:
+            conversation = self.store.get_by_ndr_id(ndr_id, conn=conn)
+            if conversation is None:
+                raise ValueError("Conversation not found")
+            validate_transition(conversation.status, ConversationStatus.NEEDS_REVIEW)
+            conversation.status = ConversationStatus.NEEDS_REVIEW
+            conversation.escalation_reason = reason
+            self.store.update_conversation(conversation, conn=conn)
+            return conversation
+
+    def process_timeouts(
+        self,
+        stale_after_minutes: int = 30,
+        max_reminders: int = 1,
+        phone_lookup=None,
+        now=None,
+    ) -> dict:
+        """Send at most max_reminders to stale waiting conversations, then escalate."""
+        reference_now = now or datetime.now(timezone.utc)
+        cutoff = (reference_now - timedelta(minutes=stale_after_minutes)).isoformat()
+        reminded = []
+        escalated = []
+        suppressed = []
+
+        with self.store.transaction() as conn:
+            stale = self.store.get_stale_waiting_conversations(cutoff, conn=conn)
+            for conv in stale:
+                if conv.reminder_count >= max_reminders:
+                    validate_transition(conv.status, ConversationStatus.NEEDS_REVIEW)
+                    conv.status = ConversationStatus.NEEDS_REVIEW
+                    conv.escalation_reason = "customer_no_reply_timeout"
+                    self.store.update_conversation(conv, conn=conn)
+                    escalated.append(conv.ndr_id)
+                    continue
+
+                phone = phone_lookup(conv) if phone_lookup else None
+                if not phone:
+                    validate_transition(conv.status, ConversationStatus.NEEDS_REVIEW)
+                    conv.status = ConversationStatus.NEEDS_REVIEW
+                    conv.escalation_reason = "customer_no_reply_timeout"
+                    self.store.update_conversation(conv, conn=conn)
+                    escalated.append(conv.ndr_id)
+                    continue
+
+                reminder_text = get_reminder_template(conv.language)
+                msg = Message(
+                    conversation_id=conv.conversation_id,
+                    direction=MessageDirection.OUTBOUND,
+                    content=reminder_text,
+                    status=MessageStatus.PENDING,
+                )
+                prepared = self._dispatch_outbound(phone, msg)
+                if prepared is None:
+                    validate_transition(conv.status, ConversationStatus.SUPPRESSED)
+                    conv.status = ConversationStatus.SUPPRESSED
+                    self.store.update_conversation(conv, conn=conn)
+                    suppressed.append(conv.ndr_id)
+                    continue
+
+                self.store.add_message(prepared, conn=conn)
+                conv.reminder_count += 1
+                self.store.update_conversation(conv, conn=conn)
+                reminded.append(conv.ndr_id)
+
+        return {
+            "reminded": reminded,
+            "escalated": escalated,
+            "suppressed": suppressed,
+        }
