@@ -161,3 +161,34 @@ def test_duplicate_operation_is_blocked_after_restart(tmp_path, monkeypatch):
 
 
     
+def test_tms_client_recovers_stale_operations(tmp_path):
+    client = TMSClient("https://example.test", "test-key")
+    client.idempotency_store = IdempotencyStore(
+        tmp_path / "recovery.db"
+    )
+
+    client.idempotency_store.prepare(
+        "operation-stale",
+        "schedule_reattempt"
+    )
+
+    import sqlite3
+
+    with sqlite3.connect(client.idempotency_store.db_path) as conn:
+        conn.execute(
+            """
+            UPDATE operations
+            SET updated_at = datetime('now', '-5 minutes')
+            WHERE operation_id = ?
+            """,
+            ("operation-stale",)
+        )
+
+    recovered = client.recover_stale_operations(120)
+
+    assert recovered == 1
+    assert client.idempotency_store.get(
+        "operation-stale"
+    )["status"] == "UNCERTAIN"
+
+    client.client.close()

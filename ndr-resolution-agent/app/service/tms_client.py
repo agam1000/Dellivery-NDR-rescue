@@ -37,6 +37,12 @@ class TMSClient:
         )
         
 
+    def recover_stale_operations(self, stale_after_seconds=120):
+        return self.idempotency_store.mark_stale_pending_as_uncertain(
+            stale_after_seconds=stale_after_seconds
+        )
+
+
     def get_shipment(self, awb: str):
         response = self._request_with_retry(
             "GET",

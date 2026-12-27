@@ -168,4 +168,35 @@ class IdempotencyStore:
             "idempotency_key": row[2],
             "status": row[3]
         }
+
+
     
+    def mark_stale_pending_as_uncertain(self, stale_after_seconds=120):
+        if stale_after_seconds <= 0:
+            raise ValueError("stale_after_seconds must be positive")
+
+        conn = sqlite3.connect(self.db_path, timeout=30)
+
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+
+            cursor = conn.execute(
+                """
+                UPDATE operations
+                SET status = 'UNCERTAIN',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE status = 'PENDING'
+                AND updated_at < datetime('now', ?)
+                """,
+                (f"-{stale_after_seconds} seconds",)
+            )
+
+            conn.commit()
+            return cursor.rowcount
+
+        except Exception:
+            conn.rollback()
+            raise
+
+        finally:
+            conn.close()
