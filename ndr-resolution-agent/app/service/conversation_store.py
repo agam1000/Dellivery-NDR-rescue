@@ -8,7 +8,12 @@ from app.models.conversation import (
     ConversationStatus,
     validate_transition,
 )
-from app.models.message import Message, MessageDirection, MessageStatus
+from app.models.message import (
+    Message,
+    MessageDirection,
+    MessageStatus,
+    validate_message_transition,
+)
 
 
 class ConversationStore:
@@ -75,6 +80,7 @@ class ConversationStore:
                     direction TEXT NOT NULL,
                     content TEXT NOT NULL,
                     status TEXT NOT NULL,
+                    provider_message_id TEXT,
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (conversation_id)
                         REFERENCES conversations(conversation_id)
@@ -82,9 +88,32 @@ class ConversationStore:
                 )
             """)
 
+            msg_columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            if "provider_message_id" not in msg_columns:
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN provider_message_id TEXT"
+                )
+
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_messages_conversation
                 ON messages(conversation_id, created_at)
+            """)
+
+            conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_provider_id
+                ON messages(provider_message_id)
+                WHERE provider_message_id IS NOT NULL
+            """)
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS webhook_events (
+                    event_id TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    processed_at TEXT NOT NULL
+                )
             """)
 
     def create_conversation(self, conversation: Conversation, conn=None):
@@ -211,19 +240,142 @@ class ConversationStore:
         conn.execute("""
             INSERT INTO messages (
                 message_id, conversation_id,
-                direction, content, status, created_at
+                direction, content, status, provider_message_id, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (
             message.message_id,
             message.conversation_id,
             message.direction.value,
             message.content,
             message.status.value,
+            message.provider_message_id,
             message.created_at.isoformat()
         ))
 
         return message
+
+    def update_message_status(
+        self,
+        message_id: str,
+        status: MessageStatus,
+        provider_message_id: str = None,
+        conn=None,
+    ):
+        if conn is not None:
+            return self._update_message_status(
+                conn, message_id, status, provider_message_id
+            )
+        with self._connect(immediate=True) as tx_conn:
+            return self._update_message_status(
+                tx_conn, message_id, status, provider_message_id
+            )
+
+    def _update_message_status(self, conn, message_id, status, provider_message_id):
+        row = conn.execute(
+            "SELECT * FROM messages WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("Message not found")
+
+        current_status = MessageStatus(row["status"])
+        validate_message_transition(current_status, status)
+
+        new_provider_id = provider_message_id or row["provider_message_id"]
+        conn.execute(
+            """
+            UPDATE messages
+            SET status = ?, provider_message_id = ?
+            WHERE message_id = ?
+            """,
+            (status.value, new_provider_id, message_id),
+        )
+        updated = conn.execute(
+            "SELECT * FROM messages WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+        return self._row_to_message(updated)
+
+    def update_message_status_by_provider_id(
+        self,
+        provider_message_id: str,
+        status: MessageStatus,
+        conn=None,
+    ):
+        if conn is not None:
+            return self._update_message_status_by_provider_id(
+                conn, provider_message_id, status
+            )
+        with self._connect(immediate=True) as tx_conn:
+            return self._update_message_status_by_provider_id(
+                tx_conn, provider_message_id, status
+            )
+
+    def _update_message_status_by_provider_id(
+        self, conn, provider_message_id, status
+    ):
+        row = conn.execute(
+            "SELECT * FROM messages WHERE provider_message_id = ?",
+            (provider_message_id,),
+        ).fetchone()
+        if row is None:
+            return None
+
+        current_status = MessageStatus(row["status"])
+        validate_message_transition(current_status, status)
+
+        conn.execute(
+            "UPDATE messages SET status = ? WHERE message_id = ?",
+            (status.value, row["message_id"]),
+        )
+        updated = conn.execute(
+            "SELECT * FROM messages WHERE message_id = ?",
+            (row["message_id"],),
+        ).fetchone()
+        return self._row_to_message(updated)
+
+    def get_active_by_customer_id(self, customer_id: str, conn=None):
+        """Return the most recently updated active conversation for a customer_id."""
+        active_statuses = (
+            ConversationStatus.WAITING_FOR_CUSTOMER.value,
+            ConversationStatus.COLLECTING_INFORMATION.value,
+            ConversationStatus.INITIATED.value,
+        )
+        query = """
+            SELECT * FROM conversations
+            WHERE customer_id = ? AND status IN (?, ?, ?)
+            ORDER BY updated_at DESC
+            LIMIT 1
+        """
+        params = (customer_id, *active_statuses)
+        if conn is not None:
+            row = conn.execute(query, params).fetchone()
+        else:
+            with self._connect() as tx_conn:
+                row = tx_conn.execute(query, params).fetchone()
+        if row is None:
+            return None
+        return self._row_to_conversation(row)
+
+    def record_webhook_event(self, event_id: str, event_type: str, conn=None) -> bool:
+        """Record a webhook event ID idempotently; returns True if new, False if duplicate."""
+        if conn is not None:
+            return self._record_webhook_event(conn, event_id, event_type)
+        with self._connect(immediate=True) as tx_conn:
+            return self._record_webhook_event(tx_conn, event_id, event_type)
+
+    @staticmethod
+    def _record_webhook_event(conn, event_id: str, event_type: str) -> bool:
+        cursor = conn.execute(
+            """
+            INSERT INTO webhook_events (event_id, event_type, processed_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(event_id) DO NOTHING
+            """,
+            (event_id, event_type, datetime.now(timezone.utc).isoformat()),
+        )
+        return cursor.rowcount == 1
 
     def get_messages(self, conversation_id: str, conn=None):
         if conn is not None:
@@ -265,6 +417,7 @@ class ConversationStore:
             direction=MessageDirection(row["direction"]),
             content=row["content"],
             status=MessageStatus(row["status"]),
+            provider_message_id=row["provider_message_id"],
             message_id=row["message_id"],
             created_at=datetime.fromisoformat(row["created_at"])
         )

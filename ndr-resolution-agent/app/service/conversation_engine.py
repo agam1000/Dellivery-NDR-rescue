@@ -44,6 +44,11 @@ class ConversationEngine:
         if incoming_id != conversation.customer_id:
             raise ValueError("Customer identity verification failed")
 
+    def _dispatch_outbound(self, phone, message):
+        if hasattr(self.messaging_service, "send_message"):
+            return self.messaging_service.send_message(phone, message)
+        return self.messaging_service.prepare_message(phone, message)
+
     def start_conversation(self, ndr):
         customer = ndr.get("customer", {})
         phone = customer.get("phone")
@@ -80,7 +85,7 @@ class ConversationEngine:
                 status=MessageStatus.PENDING,
             )
 
-            prepared_message = self.messaging_service.prepare_message(
+            prepared_message = self._dispatch_outbound(
                 phone,
                 message,
             )
@@ -163,7 +168,7 @@ class ConversationEngine:
                     status=MessageStatus.PENDING,
                 )
 
-                prepared_message = self.messaging_service.prepare_message(
+                prepared_message = self._dispatch_outbound(
                     phone,
                     outbound_message,
                 )

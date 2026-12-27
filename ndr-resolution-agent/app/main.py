@@ -1,8 +1,11 @@
 from fastapi import FastAPI
-from app.api.routes.evals import router
-app = FastAPI()
+from app.api.routes.evals import router as evals_router
+from app.api.routes.webhooks import router as webhooks_router
 
-app.include_router(router, prefix="/api/eval")
+app = FastAPI(title="NDR Resolution Agent API")
+
+app.include_router(evals_router, prefix="/api/eval", tags=["eval"])
+app.include_router(webhooks_router, prefix="/api/webhooks", tags=["webhooks"])
 
 @app.get("/health")
 def health():
