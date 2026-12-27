@@ -16,3 +16,6 @@ class OptOutService:
 
     def can_send_message(self, phone):
         return not self.store.is_opted_out(phone)
+
+    def get_customer_id(self, phone):
+        return self.store.get_customer_id(phone)

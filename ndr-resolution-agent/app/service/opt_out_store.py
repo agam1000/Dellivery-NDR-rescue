@@ -58,6 +58,9 @@ class OptOutStore:
             """)
 
     
+    def get_customer_id(self, phone):
+        return self._customer_id(phone)
+
     def _customer_id(self, phone):
         normalized_phone = self._normalize_phone(phone)
 
