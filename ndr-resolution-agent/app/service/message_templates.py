@@ -75,3 +75,20 @@ def get_message_template(normalized_reason: str, language: str = "en") -> str:
         return FALLBACK_TEMPLATES[language]
 
     return templates.get(language, FALLBACK_TEMPLATES[language])
+
+
+CLARIFICATION_TEMPLATES = {
+    "en": "Sorry, I couldn't understand that response. Please provide a valid answer so we can assist with your delivery.",
+    "hi": "क्षमा करें, मैं आपका जवाब समझ नहीं पाया। कृपया सही जानकारी दें ताकि हम आपकी डिलीवरी में सहायता कर सकें।",
+}
+
+def get_clarification_template(language="en"):
+    if not isinstance(language, str):
+        language = "en"
+
+    language = language.strip().lower()
+
+    if language not in ("en", "hi"):
+        language = "en"
+
+    return CLARIFICATION_TEMPLATES[language]
