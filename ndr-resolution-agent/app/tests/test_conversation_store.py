@@ -3,7 +3,8 @@ import pytest
 from app.models.conversation import Conversation, ConversationStatus
 from app.models.message import Message, MessageDirection, MessageStatus
 from app.service.conversation_store import ConversationStore
-
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 @pytest.fixture
 def store(tmp_path):
@@ -153,3 +154,44 @@ def test_persistence_after_reopening(tmp_path, conversation):
     assert saved is not None
     assert saved.ndr_id == "NDR001"
     assert saved.awb == "TEST123"
+
+
+def test_concurrent_duplicate_ndr_prevention(tmp_path):
+    store = ConversationStore(tmp_path / "conversations.db")
+    barrier = Barrier(2)
+
+    conversations = [
+        Conversation(
+            awb="AWB-001",
+            ndr_id="NDR-CONCURRENT",
+            reason_code="CUSTOMER_NOT_REACHABLE",
+            normalized_reason="CONTACT_UNAVAILABLE",
+        ),
+        Conversation(
+            awb="AWB-002",
+            ndr_id="NDR-CONCURRENT",
+            reason_code="ADDRESS_ISSUE",
+            normalized_reason="ADDRESS_CLARIFICATION",
+        ),
+    ]
+
+    def create_conversation(conversation):
+        barrier.wait()
+
+        try:
+            store.create_conversation(conversation)
+            return "created"
+        except ValueError:
+            return "duplicate"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(
+            executor.map(create_conversation, conversations)
+        )
+
+    assert results.count("created") == 1
+    assert results.count("duplicate") == 1
+
+    saved = store.get_by_ndr_id("NDR-CONCURRENT")
+
+    assert saved is not None
